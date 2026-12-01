@@ -61,8 +61,11 @@ def list_incoming_files(dbutils, run_id, expected_year=None):
     return sorted(files, key=lambda item: item["ORIGINAL_FILE_NAME"])
 
 
-def validate_file_batch(files, anio):
-    """Annotate the complete manifest; return every available discovery finding."""
+def validate_file_batch(files, anio, mes=None):
+    """Annotate the complete manifest; return every available discovery finding.
+
+    The monthly fact file FACT_TABLE_YYYYMM.csv must match ANIO and, when given, MES.
+    """
     issues = []
     if len(files) != C.EXPECTED_FILE_COUNT:
         issues.append((None, "FILE_COUNT", len(files), "Exactly four business CSV files are required."))
@@ -72,7 +75,7 @@ def validate_file_batch(files, anio):
         matches = []
         match = re.fullmatch(C.FACT_FILE_PATTERN, name, re.IGNORECASE)
         if match:
-            matches.append(("ECOMMERCE_FACT", C.FACT_FILE_PATTERN, int(match.group(1))))
+            matches.append(("ECOMMERCE_FACT", C.FACT_FILE_PATTERN, (int(match.group(1)), int(match.group(2)))))
         for logical, definition in C.EXPECTED_STATIC_FILES.items():
             if re.fullmatch(definition["pattern"], name, re.IGNORECASE):
                 matches.append((logical, definition["pattern"], None))
@@ -81,17 +84,25 @@ def validate_file_batch(files, anio):
             item.update(DISCOVERY_STATUS="FAIL", DISCOVERY_MESSAGE="Unexpected or ambiguous source file name.")
             issues.append((item, "FILE_NAME", 1, item["DISCOVERY_MESSAGE"]))
             continue
-        logical, pattern, file_year = matches[0]
+        logical, pattern, file_period = matches[0]
+        file_year, file_month = file_period if file_period else (None, None)
         item.update(
             LOGICAL_DATASET=logical,
             MATCHED_PATTERN=pattern,
             FILE_YEAR=file_year,
+            FILE_MONTH=file_month,
             DISCOVERY_STATUS="PASS",
             DISCOVERY_MESSAGE="Source identified.",
         )
-        if file_year is not None and file_year != anio:
-            item.update(DISCOVERY_STATUS="FAIL", DISCOVERY_MESSAGE="Fact file year differs from ANIO.")
-            issues.append((item, "FILE_YEAR", 1, item["DISCOVERY_MESSAGE"]))
+        if file_month is not None and not 1 <= file_month <= 12:
+            item.update(DISCOVERY_STATUS="FAIL", DISCOVERY_MESSAGE="Fact file month YYYYMM is not 01-12.")
+            issues.append((item, "FILE_PERIOD", 1, item["DISCOVERY_MESSAGE"]))
+        elif file_year is not None and (file_year != anio or (mes is not None and file_month != mes)):
+            item.update(
+                DISCOVERY_STATUS="FAIL",
+                DISCOVERY_MESSAGE=f"Fact file period {file_year}{file_month:02d} differs from ANIO/MES parameters.",
+            )
+            issues.append((item, "FILE_PERIOD", 1, item["DISCOVERY_MESSAGE"]))
     counts = Counter(item["LOGICAL_DATASET"] for item in files if item["LOGICAL_DATASET"])
     for logical in C.SOURCE_DEFINITIONS:
         if counts[logical] != 1:

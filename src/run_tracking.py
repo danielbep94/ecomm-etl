@@ -17,18 +17,6 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def parse_optional_int(value: object) -> Optional[int]:
-    if value is None:
-        return None
-    normalized = str(value).strip()
-    if not normalized or normalized.startswith("{{"):
-        return None
-    try:
-        return int(normalized)
-    except (TypeError, ValueError):
-        return None
-
-
 def normalize_optional_long(value: object) -> Optional[int]:
     """Convert Snowflake NUMBER/Decimal counts into Spark LongType values."""
     if value is None:
@@ -47,21 +35,6 @@ def normalize_optional_long(value: object) -> Optional[int]:
     if not -(2**63) <= normalized <= (2**63 - 1):
         raise OverflowError(f"Row count exceeds Spark LongType: {value!r}")
     return normalized
-
-
-def parse_utc_datetime(value: object) -> Optional[datetime]:
-    if value is None:
-        return None
-    normalized = str(value).strip()
-    if not normalized or normalized.startswith("{{"):
-        return None
-    try:
-        parsed = datetime.fromisoformat(normalized.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
 
 
 def sanitize_error_message(value: object) -> Optional[str]:
@@ -207,22 +180,6 @@ class RunContext:
             "ERROR_MESSAGE": sanitize_error_message(error_message),
             "CREATED_AT_UTC": completed_at,
         }
-
-
-def read_snowflake_metrics(
-    spark,
-    snowflake_options: Dict[str, str],
-    query: str,
-) -> Dict[str, Any]:
-    """Execute a SELECT through the connector and return one result row."""
-    row = (
-        spark.read.format("net.snowflake.spark.snowflake")
-        .options(**snowflake_options)
-        .option("query", query)
-        .load()
-        .first()
-    )
-    return row.asDict(recursive=True) if row is not None else {}
 
 
 def append_run_record(

@@ -17,7 +17,7 @@ las eliminan al finalizar.
 
 ## Reset de las tablas de prueba configuradas
 
-En Databricks, abre `tests/reset_ecommerce_test_tables.py` desde la Git folder
+En Databricks, abre `tests/reset_ecommerce_test_tables` desde la Git folder
 completa. El notebook comparte `notebooks/_bootstrap.py` mediante `%run` y llama
 a `reset_business_tables.py`, que reutiliza los esquemas y validaciones del loader.
 Los tests automáticos nunca ejecutan este notebook contra tu Snowflake real.
@@ -31,5 +31,5 @@ atómico entre tablas o sistemas; revisa TABLE_NAME/COMPLETED_TABLES si falla.
 
 El notebook muestra primero los nueve destinos y después verifica ROWS_AFTER=0.
 Necesita las dependencias Python en su propio entorno y los permisos documentados
-en el README principal. Se usa para preparar pruebas, no para añadir años ni para
-reprocesar un mes: esas cargas se hacen con el job habitual y FORCE_REPROCESS.
+en el README principal. Se usa para preparar pruebas, no para reprocesar un mes: desde 4.0
+el job habitual reemplaza automáticamente un periodo ya cargado.

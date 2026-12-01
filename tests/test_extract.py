@@ -1,5 +1,8 @@
 import datetime as dt
 import hashlib
+import shutil
+import uuid
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +12,7 @@ from src import extract as E
 
 
 def manifest():
-    names = [C.FACT_FILE_TEMPLATE.format(ANIO=2025)] + [
+    names = [C.FACT_FILE_TEMPLATE.format(ANIO=2025, MES=7)] + [
         d["expected_file_name"] for d in C.EXPECTED_STATIC_FILES.values()
     ]
     return [
@@ -68,7 +71,7 @@ def test_invalid_batch(mutation):
     if mutation == "unexpected":
         files.append({"ORIGINAL_FILE_NAME": "unexpected.csv"})
     if mutation == "wrong_year":
-        files[0]["ORIGINAL_FILE_NAME"] = C.FACT_FILE_TEMPLATE.format(ANIO=2026)
+        files[0]["ORIGINAL_FILE_NAME"] = C.FACT_FILE_TEMPLATE.format(ANIO=2026, MES=7)
     if mutation == "duplicate":
         files[1]["ORIGINAL_FILE_NAME"] = files[0]["ORIGINAL_FILE_NAME"]
     assert E.validate_file_batch(files, 2025)
@@ -108,13 +111,34 @@ def test_changed_file_not_deleted():
     assert result["deleted"] == 3 and result["remaining"] == 1
 
 
-def test_strict_csv_width_and_streamed_fingerprint(spark, tmp_path):
-    path = tmp_path / "input.csv"
+@pytest.fixture
+def spark_csv_dir(tmp_path):
+    """Yield (local_dir, uri_prefix) readable by every Spark executor.
+
+    Locally the driver's tmp_path works with a file: URI. On a Databricks cluster the
+    executors cannot see the driver's /tmp, so use DBFS through its /dbfs mount.
+    """
+    dbfs = Path("/dbfs")
+    if not dbfs.is_dir():
+        yield tmp_path, tmp_path.as_uri()
+        return
+    relative = f"tmp/ecomm-etl-tests/{uuid.uuid4().hex}"
+    local = dbfs / relative
+    local.mkdir(parents=True)
+    try:
+        yield local, f"dbfs:/{relative}"
+    finally:
+        shutil.rmtree(local, ignore_errors=True)
+
+
+def test_strict_csv_width_and_streamed_fingerprint(spark, spark_csv_dir):
+    local_dir, uri_prefix = spark_csv_dir
     content = '\ufeff A ,B\n"hello, world",2\nextra,3,4\n"unfinished,5\n'
-    path.write_text(content, encoding="utf-8")
-    assert E.fingerprint_file(spark, path.as_uri()) == hashlib.sha256(content.encode()).hexdigest()
-    assert E.read_csv_header(spark, path.as_uri()) == [" A ", "B"]
-    records = E.read_source_strings(spark, str(path), ["A", "B"]).collect()
+    (local_dir / "input.csv").write_text(content, encoding="utf-8")
+    uri = f"{uri_prefix}/input.csv"
+    assert E.fingerprint_file(spark, uri) == hashlib.sha256(content.encode()).hexdigest()
+    assert E.read_csv_header(spark, uri) == [" A ", "B"]
+    records = E.read_source_strings(spark, uri, ["A", "B"]).collect()
     assert records[0].A == "hello, world"
     assert records[1]._CSV_ERROR == "FIELD_COUNT_MISMATCH"
     assert records[2]._CSV_ERROR == "MALFORMED_CSV_RECORD"
@@ -147,10 +171,12 @@ def test_names_from_databricks_incoming_screenshot():
         "2004_TBL_BI_BQ_CAT_ECOMM_PRODUCTS_EDP.csv",
         "2006_TBL_BI_BQ_CAT_ECOMM_PRODUCTS_PET_BEC.csv",
         "TBL_BI_BQ_CAT_ECOMM_POS.csv",
-        "TBL_BI_BQ_FACTS_ECOMM_ONE_DANONE_FULL_2026.csv",
+        "FACT_TABLE_202611.csv",
     ]
     files = [{"ORIGINAL_FILE_NAME": name} for name in names]
-    assert E.validate_file_batch(files, 2026) == []
+    assert E.validate_file_batch(files, 2026, 11) == []
+    fact = next(f for f in files if f["LOGICAL_DATASET"] == "ECOMMERCE_FACT")
+    assert (fact["FILE_YEAR"], fact["FILE_MONTH"]) == (2026, 11)
     assert {f["LOGICAL_DATASET"] for f in files} == set(C.SOURCE_DEFINITIONS)
     assert all(f["DISCOVERY_STATUS"] == "PASS" for f in files)
 
@@ -164,6 +190,33 @@ def test_edp_name_aliases_preserve_physical_name(name):
     assert E.validate_file_batch(files, 2025) == []
     assert files[1]["LOGICAL_DATASET"] == "EDP_CATALOG"
     assert files[1]["ORIGINAL_FILE_NAME"] == name
+
+
+def test_monthly_fact_period_must_match_parameters():
+    files = manifest()
+    assert E.validate_file_batch(files, 2025, 7) == []
+    issues = E.validate_file_batch(manifest(), 2025, 8)
+    assert [rule for _, rule, _, _ in issues] == ["FILE_PERIOD"]
+    issues = E.validate_file_batch(manifest(), 2024, 7)
+    assert [rule for _, rule, _, _ in issues] == ["FILE_PERIOD"]
+
+
+@pytest.mark.parametrize("name", ["FACT_TABLE_202613.csv", "FACT_TABLE_202600.csv"])
+def test_monthly_fact_invalid_month_rejected(name):
+    files = manifest()
+    files[0]["ORIGINAL_FILE_NAME"] = name
+    issues = E.validate_file_batch(files, 2026, 1)
+    assert any(rule == "FILE_PERIOD" for _, rule, _, _ in issues)
+
+
+@pytest.mark.parametrize(
+    "name", ["TBL_BI_BQ_FACTS_ECOMM_ONE_DANONE_FULL_2025.csv", "FACT_TABLE_2025.csv", "FACT_TABLE_20257.csv"]
+)
+def test_old_or_malformed_fact_names_rejected(name):
+    files = manifest()
+    files[0]["ORIGINAL_FILE_NAME"] = name
+    issues = E.validate_file_batch(files, 2025, 7)
+    assert any(rule == "FILE_NAME" for _, rule, _, _ in issues)
 
 
 def test_both_edp_aliases_in_one_batch_are_rejected():

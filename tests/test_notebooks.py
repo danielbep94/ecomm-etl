@@ -18,7 +18,8 @@ def execute_notebook(name, values, *, path=None):
     runtime = {
         "__name__": "__databricks_notebook__",
         "__file__": str(path or source),
-        "dbutils": SimpleNamespace(),  # No widget API: notebooks must use manual variables.
+        # No widget API: notebooks must use manual variables. restartPython is a no-op (the %pip cell is a comment).
+        "dbutils": SimpleNamespace(library=SimpleNamespace(restartPython=lambda: None)),
         "spark": Mock(),
         "display": Mock(),
     }
@@ -50,8 +51,7 @@ def execute_notebook(name, values, *, path=None):
     "values,expected",
     [
         ({"ANIO": 2025, "MES": 7, "FORCE_REPROCESS": False}, (2025, 7, False)),
-        ({"ANIO": 2025, "MES": "ALL", "FORCE_REPROCESS": False}, (2025, "ALL", False)),
-        ({}, (2026, "ALL", True)),
+        ({"ANIO": "2026", "MES": "11", "FORCE_REPROCESS": "true"}, (2026, 11, True)),
     ],
 )
 def test_job_passes_manual_parameters_and_displays_summary(monkeypatch, values, expected):
@@ -72,6 +72,15 @@ def test_job_passes_manual_parameters_and_displays_summary(monkeypatch, values, 
     assert run.call_args.kwargs == {"spark": runtime["spark"], "dbutils": runtime["dbutils"]}
     run.assert_called_once()
     runtime["display"].assert_called_once()
+
+
+def test_job_rejects_annual_load_before_starting_pipeline(monkeypatch):
+    # Since 4.0 the fact file holds one month; MES="ALL" is only allowed in QA.
+    run = Mock()
+    monkeypatch.setattr(M, "run_pipeline", run)
+    with pytest.raises(ValidationError, match="MES=ALL"):
+        execute_notebook("job_ecommerce_danone.py", {"ANIO": 2026, "MES": "ALL"})
+    run.assert_not_called()
 
 
 def test_blank_job_parameters_do_not_start_pipeline(monkeypatch):

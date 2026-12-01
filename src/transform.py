@@ -203,14 +203,25 @@ class ValidationReport:
             )
 
 
-def validate_parameters(anio, mes, force_reprocess=False):
+def validate_parameters(anio, mes, force_reprocess=False, *, allow_all=False):
+    """Validate job parameters. Loads are monthly only (4.0); ALL is accepted only for read-only QA.
+
+    FORCE_REPROCESS is still parsed for backward compatibility with existing job parameters,
+    but a previously loaded period is now always replaced automatically.
+    """
     if isinstance(anio, bool) or not re.fullmatch(r"[1-9]\d{3}", str(anio).strip()):
         raise ValidationError("ANIO must be a four-digit integer.", "PERIOD_VALIDATION_ERROR")
     annual = str(mes).strip().upper() == "ALL"
+    if annual and not allow_all:
+        raise ValidationError(
+            "MES=ALL is no longer supported for loads: the fact file FACT_TABLE_YYYYMM.csv contains one month. "
+            "Use MES 1–12.",
+            "PERIOD_VALIDATION_ERROR",
+        )
     if not annual and (
         isinstance(mes, bool) or not re.fullmatch(r"\d{1,2}", str(mes).strip()) or not 1 <= int(mes) <= 12
     ):
-        raise ValidationError("MES must be 1–12, or ALL to replace the selected year.", "PERIOD_VALIDATION_ERROR")
+        raise ValidationError("MES must be 1–12.", "PERIOD_VALIDATION_ERROR")
     if isinstance(force_reprocess, bool):
         force = force_reprocess
     elif str(force_reprocess).strip().lower() in {"true", "false"}:
@@ -417,7 +428,29 @@ def validate_and_cast_source(raw, dataset, report, source, cache_frames):
             n = typed.where(F.col(column) < 0).count()
             report.add(dataset, "NONNEGATIVE_" + column, n, column=column, source=source)
     if "FACTOR_CONVERSION" in columns:
-        invalid_factors = typed.where(F.col("FACTOR_CONVERSION") <= 0)
+        # A zero factor means "no factor": store NULL and warn with the affected products.
+        zero_factors = typed.where(F.col("FACTOR_CONVERSION") == 0)
+        n = zero_factors.count()
+        report.add(
+            dataset,
+            "ZERO_FACTOR_CONVERSION_AS_NULL",
+            n,
+            category="NULLABLE",
+            severity="WARNING",
+            column="FACTOR_CONVERSION",
+            source=source,
+            description="FACTOR_CONVERSION=0 is treated as missing and stored as NULL.",
+            sample=_sample(zero_factors, keys + ["FACTOR_CONVERSION"]) if n else None,
+        )
+        if n:
+            typed = typed.withColumn(
+                "FACTOR_CONVERSION",
+                F.when(F.col("FACTOR_CONVERSION") == 0, F.lit(None).cast("double")).otherwise(
+                    F.col("FACTOR_CONVERSION")
+                ),
+            ).cache()
+            cache_frames.append(typed)
+        invalid_factors = typed.where(F.col("FACTOR_CONVERSION") < 0)
         n = invalid_factors.count()
         report.add(
             dataset,
@@ -425,7 +458,7 @@ def validate_and_cast_source(raw, dataset, report, source, cache_frames):
             n,
             column="FACTOR_CONVERSION",
             source=source,
-            description="NULL is allowed; a non-null conversion factor must be greater than zero.",
+            description="NULL or 0 (stored as NULL) are allowed; a negative conversion factor is invalid.",
             sample=_sample(invalid_factors, keys + ["FACTOR_CONVERSION"]) if n else None,
         )
     return typed, stats["ROWS"]
@@ -573,7 +606,8 @@ def detect_fact_period(frame, anio, mes, report, source=None):
         r[0] for r in dated.where(F.col("_TIME_DATE").isNotNull()).select(F.length("_TIME_TEXT")).distinct().collect()
     ]
     invalid = dated.where(F.col("_TIME_DATE").isNull()).count()
-    wrong_year = dated.where(F.col("ANIO") != anio).count()
+    outside = dated.where(F.col("_TIME_DATE").isNotNull() & ~F.coalesce(F.expr(period_predicate(anio, mes)), F.lit(False)))
+    wrong_period = outside.count()
     unknown = dated.where(F.col("NORMALIZED_BU").isNull()).count()
     report.add(
         "ECOMMERCE_FACT",
@@ -584,7 +618,16 @@ def detect_fact_period(frame, anio, mes, report, source=None):
         sample=_sample(dated.where(F.col("_TIME_DATE").isNull()), ["TIME_ID"]) if invalid else None,
     )
     report.add("ECOMMERCE_FACT", "CONSISTENT_TIME_ID_FORMAT", int(len(lengths) > 1), category="PERIOD", source=source)
-    report.add("ECOMMERCE_FACT", "ANNUAL_SOURCE_YEAR", wrong_year, category="PERIOD", source=source)
+    # 4.0: the monthly file must contain only the requested ANIO/MES; other rows invalidate the batch.
+    report.add(
+        "ECOMMERCE_FACT",
+        "SOURCE_PERIOD_MATCHES_FILE",
+        wrong_period,
+        category="PERIOD",
+        source=source,
+        description="Every TIME_ID must belong to the ANIO/MES of FACT_TABLE_YYYYMM.csv.",
+        sample=_sample(outside, ["TIME_ID"]) if wrong_period else None,
+    )
     report.add(
         "ECOMMERCE_FACT",
         "KNOWN_BU",
@@ -761,6 +804,56 @@ def validate_references(fact, edp, waters, stores, report, source=None):
             source=source,
         )
     return metrics
+
+
+NEW_FACT_CATALOG_MISMATCH_MESSAGE = (
+    "The new catalogs do not match the new fact table: products in the monthly fact file are missing "
+    "from the new EDP/WATERS catalogs."
+)
+HISTORICAL_FACT_CATALOG_MISMATCH_MESSAGE = (
+    "The new catalogs do not match the historical fact table data: products already loaded in "
+    "previous periods are missing from the new EDP/WATERS catalogs."
+)
+
+
+def new_fact_catalog_mismatch(report):
+    """True when any product/BU referential rule of the new fact failed against the new catalogs."""
+    return any(
+        r["VALIDATION_STATUS"] == "FAIL"
+        and r["LOGICAL_DATASET"] == "ECOMMERCE_FACT"
+        and r["VALIDATION_RULE"] in {"BU_DERIVATION_PRODUCT_EXISTS", "KNOWN_BU", "UNMATCHED_PRODUCT_ROWS"}
+        for r in report.records
+    )
+
+
+def validate_historical_references(historical, edp, waters, report, anio, mes):
+    """Check every already-loaded fact row outside ANIO/MES against the NEW product catalogs.
+
+    The new catalogs replace the active ones, so historical sales must still find their
+    ID_INTERNO + NORMALIZED_BU in them. The requested period is excluded because it is replaced.
+    """
+    keys = ["ID_INTERNO", "NORMALIZED_BU"]
+    previous = historical.where(~F.coalesce(F.expr(period_predicate(anio, mes)), F.lit(False)))
+    missing = previous.join(product_keys(edp, waters), keys, "left_anti")
+    unmatched = missing.count()
+    report.add(
+        "ECOMMERCE_FACT",
+        "HISTORICAL_UNMATCHED_PRODUCT_ROWS",
+        unmatched,
+        category="REFERENTIAL",
+        source=C.FACT_CURATED_TABLE,
+        description=HISTORICAL_FACT_CATALOG_MISMATCH_MESSAGE if unmatched else None,
+    )
+    if unmatched:
+        report.add_detail(
+            missing.groupBy(*keys, "ANIO", "MES").agg(F.count("*").alias("N")),
+            keys + ["ANIO", "MES"],
+            dataset="ECOMMERCE_FACT",
+            rule="HISTORICAL_UNMATCHED_PRODUCT_ROWS",
+            category="REFERENTIAL",
+            source=C.FACT_CURATED_TABLE,
+        )
+    return unmatched
 
 
 def enrich_fact(monthly, edp, waters, stores):

@@ -258,10 +258,13 @@ def test_period_filtering_unknown_bu_and_mixed_dates(spark):
     assert metrics["INVALID_TIME_ID_ROWS"] == 1 and metrics["UNKNOWN_BU_ROWS"] == 1
     assert {r["VALIDATION_RULE"] for r in report.records if r["VALIDATION_STATUS"] == "FAIL"} >= {
         "CONSISTENT_TIME_ID_FORMAT",
-        "ANNUAL_SOURCE_YEAR",
+        "SOURCE_PERIOD_MATCHES_FILE",
         "KNOWN_BU",
         "TIME_ID_FORMAT",
     }
+    # 4.0: valid dates outside 2025-07 (202508 and 202607) invalidate the monthly batch.
+    outside = next(r for r in report.records if r["VALIDATION_RULE"] == "SOURCE_PERIOD_MATCHES_FILE")
+    assert outside["AFFECTED_ROWS"] == 2
 
 
 def test_missing_references_and_join_multiplication(spark, catalogs):
@@ -328,14 +331,17 @@ def test_valid_explicit_types_preserve_exact_long_values(spark, catalogs):
 
 @pytest.mark.parametrize("month", ["ALL", "all", " ALL "])
 def test_annual_scope_parameters(month):
-    assert V.validate_parameters(2026, month) == (2026, "ALL", False)
+    # 4.0: ALL is rejected for loads and accepted only for read-only QA.
+    with pytest.raises(V.ValidationError, match="MES=ALL"):
+        V.validate_parameters(2026, month)
+    assert V.validate_parameters(2026, month, allow_all=True) == (2026, "ALL", False)
     assert str(V.period_bounds(2026, "ALL")[0]) == "2026-01-01"
     assert str(V.period_bounds(2026, "ALL")[1]) == "2026-12-31"
 
 
 @pytest.mark.parametrize("month", [None, "", " ", 0, "YEAR"])
 def test_empty_or_implicit_annual_scope_rejected(month):
-    with pytest.raises(V.ValidationError, match="ALL"):
+    with pytest.raises(V.ValidationError, match="MES"):
         V.validate_parameters(2026, month)
 
 
@@ -450,7 +456,9 @@ def test_nullable_conversion_factor_warns_and_invalid_factors_identify_products(
     try:
         frame, count = V.validate_and_cast_source(raw, "WATERS_CATALOG", report, "waters.csv", cache)
         assert count == 5 and report.failed
-        assert frame.where("FACTOR_CONVERSION IS NULL").count() == 2
+        # Missing, '-' and 0 are stored as NULL; 0.1 and -0.2 keep their values.
+        assert frame.where("FACTOR_CONVERSION IS NULL").count() == 3
+        assert frame.where("ID_INTERNO = 3").first().FACTOR_CONVERSION is None
         warnings = [
             r
             for r in report.records
@@ -458,11 +466,16 @@ def test_nullable_conversion_factor_warns_and_invalid_factors_identify_products(
         ]
         assert len(warnings) == 1 and warnings[0]["VALIDATION_RULE"] == "NULLABLE_FACTOR_CONVERSION"
         assert warnings[0]["AFFECTED_ROWS"] == 2
+        zero = next(r for r in report.records if r["VALIDATION_RULE"] == "ZERO_FACTOR_CONVERSION_AS_NULL")
+        assert zero["VALIDATION_STATUS"] == "WARNING" and zero["AFFECTED_ROWS"] == 1
+        assert {(r["ID_INTERNO"], r["FACTOR_CONVERSION"]) for r in json.loads(zero["SAMPLE_RECORDS_JSON"])} == {
+            (3, 0.0)
+        }
         errors = [r for r in report.records if r["VALIDATION_STATUS"] == "FAIL"]
         assert len(errors) == 1 and errors[0]["VALIDATION_RULE"] == "POSITIVE_FACTOR_CONVERSION"
-        assert errors[0]["AFFECTED_ROWS"] == 2
+        assert errors[0]["AFFECTED_ROWS"] == 1
         samples = json.loads(errors[0]["SAMPLE_RECORDS_JSON"])
-        assert {(r["ID_INTERNO"], r["FACTOR_CONVERSION"]) for r in samples} == {(3, 0.0), (4, -0.2)}
+        assert {(r["ID_INTERNO"], r["FACTOR_CONVERSION"]) for r in samples} == {(4, -0.2)}
     finally:
         for item in cache:
             item.unpersist()
@@ -491,3 +504,74 @@ def test_missing_bu_rejects_ambiguous_and_unknown_products(spark, catalogs):
     result, metrics = V.infer_fact_bu(fact, edp, waters.unionByName(edp), report)
     assert result.count() == 2 and all(r.NORMALIZED_BU is None for r in result.collect())
     assert metrics["ambiguous_rows"] == metrics["unmatched_rows"] == 1 and report.failed
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [],  # First load: no historical facts.
+        [(1, "EDP", 2025, 12), (2, "WATERS", 2026, 9)],
+        [(999, "EDP", 2026, 10)],  # Requested period will be replaced.
+    ],
+    ids=["empty_history", "both_catalogs_match", "replacement_period_excluded"],
+)
+def test_historical_references_pass(spark, catalogs, rows):
+    edp, waters, _ = catalogs
+    historical = spark.createDataFrame(rows, "ID_INTERNO long, NORMALIZED_BU string, ANIO int, MES int")
+    report = V.ValidationReport(spark, "historical-pass", 2026, 10)
+
+    assert V.validate_historical_references(historical, edp, waters, report, 2026, 10) == 0
+    assert not report.failed and not report.detail_frames
+    assert len(report.records) == 1
+    record = report.records[0]
+    assert record["VALIDATION_RULE"] == "HISTORICAL_UNMATCHED_PRODUCT_ROWS"
+    assert record["VALIDATION_STATUS"] == "PASS" and record["AFFECTED_ROWS"] == 0
+    assert record["SOURCE_FILE_NAME"] == C.FACT_CURATED_TABLE
+
+
+def test_historical_references_count_every_missing_row_and_group_details(spark, catalogs):
+    import json
+
+    edp, waters, _ = catalogs
+    historical = spark.createDataFrame(
+        [
+            (1, "EDP", 2025, 10),  # Same month in a different year must NOT be excluded.
+            (1, "EDP", 2025, 10),
+            (1, "EDP", 2026, 9),
+            (1, "EDP", 2026, 10),  # Requested period is excluded.
+            (2, "WATERS", 2026, 9),  # Still present in the new waters catalog.
+        ],
+        "ID_INTERNO long, NORMALIZED_BU string, ANIO int, MES int",
+    )
+    # A new EDP catalog removed product 1; the old catalog must not mask that removal.
+    report = V.ValidationReport(spark, "historical-missing", 2026, 10)
+    assert V.validate_historical_references(historical, edp.limit(0), waters, report, 2026, 10) == 3
+    assert report.failed and report.error_type == "REFERENTIAL_VALIDATION_ERROR"
+    record = report.records[0]
+    assert record["SEVERITY"] == "ERROR" and record["VALIDATION_STATUS"] == "FAIL"
+    assert record["ERROR_DESCRIPTION"] == V.HISTORICAL_FACT_CATALOG_MISMATCH_MESSAGE
+    assert record["SOURCE_FILE_NAME"] == C.FACT_CURATED_TABLE
+    assert "HISTORICAL_UNMATCHED_PRODUCT_ROWS (3 affected)" in report.failure_summary()
+
+    details = report.dataframe().where("VALIDATION_CATEGORY = 'REFERENTIAL_DETAIL'").collect()
+    observed = {}
+    for detail in details:
+        key = json.loads(detail.KEY_VALUE)
+        observed[(key["ID_INTERNO"], key["NORMALIZED_BU"], key["ANIO"], key["MES"])] = detail.AFFECTED_ROWS
+        assert detail.VALIDATION_RULE == "HISTORICAL_UNMATCHED_PRODUCT_ROWS"
+        assert detail.SEVERITY == "ERROR" and detail.VALIDATION_STATUS == "FAIL"
+        assert detail.RUN_ID == "historical-missing"
+    assert observed == {(1, "EDP", 2025, 10): 2, (1, "EDP", 2026, 9): 1}
+    assert sum(observed.values()) == record["AFFECTED_ROWS"] == 3
+
+
+@pytest.mark.parametrize("bu", ["WATERS", None], ids=["wrong_bu", "null_bu"])
+def test_historical_references_require_product_and_bu_match(spark, catalogs, bu):
+    edp, waters, _ = catalogs
+    historical = spark.createDataFrame(
+        [(1, bu, 2026, 9)], "ID_INTERNO long, NORMALIZED_BU string, ANIO int, MES int"
+    )
+    report = V.ValidationReport(spark, "historical-bu", 2026, 10)
+    # Product 1 exists in EDP, but not with this historical BU.
+    assert V.validate_historical_references(historical, edp, waters, report, 2026, 10) == 1
+    assert report.failed and len(report.detail_frames) == 1

@@ -10,6 +10,77 @@ from src.run_tracking import PipelineError
 _REAL_CATALOG_DUPLICATE_VALIDATOR = M.V.validate_catalog_duplicates
 
 
+def test_historical_catalog_mismatch_stops_before_every_business_write(pipeline, monkeypatch, capsys):
+    def historical_failure(historical, edp, waters, report, anio, mes):
+        report.add(
+            "ECOMMERCE_FACT", "HISTORICAL_UNMATCHED_PRODUCT_ROWS", 3,
+            category="REFERENTIAL", source=C.FACT_CURATED_TABLE,
+            description=M.V.HISTORICAL_FACT_CATALOG_MISMATCH_MESSAGE,
+        )
+        return 3
+
+    pipeline["historical_check"].side_effect = historical_failure
+    snowflake_load = Mock()
+    monkeypatch.setattr(M.L, "load_snowflake_period", snowflake_load)
+    with pytest.raises(M.V.ValidationError, match="new catalogs do not match the historical fact") as captured:
+        M.run_pipeline(2025, 7)
+    assert "HISTORICAL_UNMATCHED_PRODUCT_ROWS (3 affected)" in str(captured.value)
+    assert "PROCESS STOPPED: " + M.V.HISTORICAL_FACT_CATALOG_MISMATCH_MESSAGE in capsys.readouterr().out
+    pipeline["historical_check"].assert_called_once()
+    M.L.load_catalog_snapshot.assert_not_called()
+    M.L.load_monthly_delta.assert_not_called()
+    snowflake_load.assert_not_called()
+    pipeline["move"].assert_not_called()
+    record = pipeline["tracking"].call_args.args[3]
+    assert record["STATUS"] == "VALIDATION_FAILED"
+    assert "HISTORICAL_UNMATCHED_PRODUCT_ROWS" in record["ERROR_MESSAGE"]
+
+
+def test_new_fact_mismatch_skips_historical_check_and_blocks_writes(pipeline, monkeypatch, capsys):
+    def new_fact_failure(fact, edp, waters, stores, report, source):
+        report.add("ECOMMERCE_FACT", "UNMATCHED_PRODUCT_ROWS", 2, category="REFERENTIAL", source=source)
+        return {"UNMATCHED_PRODUCT_ROWS": 2, "UNMATCHED_STORE_ROWS": 0}
+
+    monkeypatch.setattr(M.V, "validate_references", new_fact_failure)
+    snowflake_load = Mock()
+    monkeypatch.setattr(M.L, "load_snowflake_period", snowflake_load)
+    with pytest.raises(M.V.ValidationError, match="new catalogs do not match the new fact"):
+        M.run_pipeline(2025, 7)
+    assert "PROCESS STOPPED: " + M.V.NEW_FACT_CATALOG_MISMATCH_MESSAGE in capsys.readouterr().out
+    pipeline["historical_check"].assert_not_called()
+    M.L.load_catalog_snapshot.assert_not_called()
+    M.L.load_monthly_delta.assert_not_called()
+    snowflake_load.assert_not_called()
+    pipeline["move"].assert_not_called()
+
+
+def test_historical_check_receives_new_catalog_frames_after_new_fact_check(pipeline, monkeypatch):
+    catalogs_seen = {}
+    events = []
+
+    def new_fact_pass(fact, edp, waters, stores, report, source):
+        catalogs_seen.update(edp=edp, waters=waters)
+        events.append("new_fact")
+        return {"UNMATCHED_PRODUCT_ROWS": 0, "UNMATCHED_STORE_ROWS": 0}
+
+    def historical_pass(historical, edp, waters, report, anio, mes):
+        assert events == ["new_fact"]
+        assert edp is catalogs_seen["edp"] and waters is catalogs_seen["waters"]
+        assert historical is pipeline["spark"].table.return_value
+        assert (anio, mes) == (2025, 7)
+        events.append("historical")
+        M.L.load_catalog_snapshot.assert_not_called()
+        M.L.load_monthly_delta.assert_not_called()
+        return 0
+
+    monkeypatch.setattr(M.V, "validate_references", new_fact_pass)
+    pipeline["historical_check"].side_effect = historical_pass
+    record = M.run_pipeline(2025, 7)
+    assert record["STATUS"] == "SUCCEEDED" and events == ["new_fact", "historical"]
+    pipeline["historical_check"].assert_called_once()
+    assert M.L.load_catalog_snapshot.call_count == 3 and M.L.load_monthly_delta.call_count == 2
+
+
 class Frame:
     def __init__(self, n=2):
         self.n = n
@@ -33,7 +104,7 @@ def pipeline(monkeypatch):
     monkeypatch.setattr(M.L, "get_snowflake_connector", Mock(return_value=Mock(__version__="test-connector")))
     monkeypatch.setattr(M.L, "verify_hive_objects", Mock())
     monkeypatch.setattr(M.E, "verify_runtime_directories", Mock())
-    names = [C.FACT_FILE_TEMPLATE.format(ANIO=2025)] + [
+    names = [C.FACT_FILE_TEMPLATE.format(ANIO=2025, MES=7)] + [
         d["expected_file_name"] for d in C.EXPECTED_STATIC_FILES.values()
     ]
 
@@ -56,7 +127,7 @@ def pipeline(monkeypatch):
     monkeypatch.setattr(M.E, "fingerprint_file", lambda *args: "a" * 64)
 
     def header(spark, path):
-        if "FULL" in path:
+        if "FACT_TABLE" in path:
             return C.FACT_EXPECTED_COLUMNS
         if "POS" in path:
             return C.STORE_EXPECTED_COLUMNS
@@ -78,6 +149,9 @@ def pipeline(monkeypatch):
     monkeypatch.setattr(
         M.V, "validate_references", lambda *args: {"UNMATCHED_PRODUCT_ROWS": 0, "UNMATCHED_STORE_ROWS": 0}
     )
+    # This fixture uses stub frames; Spark-level historical checks are tested in test_transform.py.
+    historical_check = Mock(return_value=0)
+    monkeypatch.setattr(M.V, "validate_historical_references", historical_check)
     monkeypatch.setattr(M.V, "enrich_fact", lambda *args: Frame())
     monkeypatch.setattr(M.V, "add_operational_metadata", lambda frame, *args, **kwargs: frame)
     monkeypatch.setattr(M.V, "period_filter", lambda *args: Frame())
@@ -103,7 +177,10 @@ def pipeline(monkeypatch):
     monkeypatch.setattr(M.E, "delete_submitted_batch", delete)
     tracking = Mock(return_value=True)
     monkeypatch.setattr(M, "append_run_record_safely", tracking)
-    return {"spark": spark, "dbutils": dbutils, "tracking": tracking, "move": move, "delete": delete}
+    return {
+        "spark": spark, "dbutils": dbutils, "tracking": tracking, "move": move, "delete": delete,
+        "historical_check": historical_check,
+    }
 
 
 @pytest.mark.parametrize("run_type,force", [("FIRST_LOAD", False), ("RETRY", False), ("REPROCESS", True)])
@@ -118,16 +195,27 @@ def test_successful_first_load_retry_and_forced_reprocess(pipeline, monkeypatch,
     assert M.L.load_monthly_delta.call_count == 2
 
 
-def test_duplicate_period_validation_never_loads_business_tables(pipeline, monkeypatch):
-    monkeypatch.setattr(M.L, "classify_run", lambda *args: "DUPLICATE_PERIOD")
-    with pytest.raises(M.V.ValidationError) as captured:
-        M.run_pipeline(2025, 7)
-    assert captured.value.error_type == "DUPLICATE_PERIOD_VALIDATION_ERROR"
+def test_previously_loaded_period_is_replaced_without_force(pipeline, monkeypatch):
+    # 4.0: a successful earlier load no longer blocks; Snowflake replaces the period.
+    monkeypatch.setattr(M.L, "classify_run", lambda *args: "REPROCESS")
+    record = M.run_pipeline(2025, 7, False)
+    assert record["STATUS"] == "SUCCEEDED"
+    assert M.L.load_monthly_delta.call_count == 2
+    pipeline["move"].assert_called_once()
+
+
+def test_annual_scope_is_rejected_for_loads(pipeline):
+    with pytest.raises(M.V.ValidationError, match="MES=ALL"):
+        M.run_pipeline(2025, "ALL", True)
+    M.L.load_monthly_delta.assert_not_called()
+
+
+def test_fact_file_month_mismatch_blocks_every_business_write(pipeline):
+    with pytest.raises(M.V.ValidationError, match="FILE_PERIOD"):
+        M.run_pipeline(2025, 8)
     M.L.load_catalog_snapshot.assert_not_called()
     M.L.load_monthly_delta.assert_not_called()
     pipeline["move"].assert_not_called()
-    pipeline["delete"].assert_called_once()
-    assert pipeline["tracking"].call_args.args[3]["STATUS"] == "VALIDATION_FAILED"
 
 
 def test_bad_header_fails_complete_batch_and_tracks_once(pipeline, monkeypatch):
@@ -149,7 +237,7 @@ def test_validation_exception_and_tracking_identify_the_failed_rule(pipeline, mo
 
     monkeypatch.setattr(M.V, "validate_and_cast_source", with_invalid_factor)
     with pytest.raises(M.V.ValidationError, match="WATERS_CATALOG.POSITIVE_FACTOR_CONVERSION") as captured:
-        M.run_pipeline(2025, "ALL", True)
+        M.run_pipeline(2025, 7)
     assert "1 affected" in str(captured.value) and "RUN_ID=" in str(captured.value)
     assert "WATERS_CATALOG.POSITIVE_FACTOR_CONVERSION" in pipeline["tracking"].call_args.args[3]["ERROR_MESSAGE"]
     M.L.load_catalog_snapshot.assert_not_called()
@@ -180,7 +268,7 @@ def test_missing_connector_is_detected_before_extraction_and_delta_writes(pipeli
     publish = Mock()
     monkeypatch.setattr(M.L, "load_snowflake_period", publish)
     with pytest.raises(PipelineError) as captured:
-        M.run_pipeline(2025, "ALL", True)
+        M.run_pipeline(2025, 7)
     assert captured.value is failure
     extract.assert_not_called()
     M.L.verify_hive_objects.assert_not_called()
@@ -378,7 +466,7 @@ def test_complete_csv_batch_real_delta_and_file_movement(spark, catalogs, tmp_pa
             [tuple(row[c] for c in columns) for row in frame.collect()],
         )
     write_csv(
-        C.FACT_FILE_TEMPLATE.format(ANIO=2025),
+        C.FACT_FILE_TEMPLATE.format(ANIO=2025, MES=7),
         C.FACT_EXPECTED_COLUMNS,
         [
             (202507, 1, 1, 2.5, 20.0),

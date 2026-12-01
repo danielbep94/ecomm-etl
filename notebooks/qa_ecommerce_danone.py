@@ -7,7 +7,7 @@
 # MAGIC Este notebook lee Delta y Snowflake sin consultar `incoming` ni ejecutar cargas.
 # MAGIC `FAIL_ON_QA_ERROR=true` hace fallar la tarea después de mostrar los hallazgos
 # MAGIC cuando el estado final es `FAIL`. Las advertencias no hacen fallar el job.
-
+# MAGIC
 # MAGIC `qa_joined_ecommerce_data` muestra las ventas de Snowflake cruzadas con
 # MAGIC productos EDP/Waters y tiendas por RUN_ID + ID. Incluye atributos PRODUCT_*/STORE_*
 # MAGIC y las banderas PRODUCT_MATCHED/STORE_MATCHED para localizar claves sin catálogo.

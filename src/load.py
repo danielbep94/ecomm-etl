@@ -297,12 +297,16 @@ def read_pipeline_history(spark, options, anio, mes, run_id=None):
     return snowflake_read(spark, options, query)
 
 
-def classify_run(history, force_reprocess):
+def classify_run(history, force_reprocess=None):
+    """Informational run type only. Since 4.0 a previously loaded period is always replaced.
+
+    force_reprocess is accepted for backward compatibility and ignored.
+    """
     statuses = history.select("STATUS")
     success = statuses.where(F.col("STATUS") == "SUCCEEDED").limit(1).count() > 0
     failed = statuses.where(F.col("STATUS").isin("FAILED", "VALIDATION_FAILED")).limit(1).count() > 0
     if success:
-        return "REPROCESS" if force_reprocess else "DUPLICATE_PERIOD"
+        return "REPROCESS"
     return "RETRY" if failed else "FIRST_LOAD"
 
 
@@ -543,7 +547,18 @@ def load_snowflake_period(spark, options, frame, anio, mes, run_id, observed_met
             target, stage = targets["ECOMMERCE_FACT"], stages["ECOMMERCE_FACT"]
             columns = [sql_identifier(c) for c in frame.columns]
             cols = ",".join(columns)
-            cursor.execute(f"DELETE FROM {target} WHERE {predicate}")
+            # Check inside the transaction whether ANIO/MES already exists in Snowflake:
+            # if yes, delete that period before inserting (REPLACE); if not, just append (APPEND).
+            existing_rows = _cursor_count(cursor, target, predicate)
+            load_action = "REPLACE" if existing_rows else "APPEND"
+            if observed_metrics is not None:
+                observed_metrics.update(load_action=load_action, existing_period_rows=existing_rows)
+            if existing_rows:
+                cursor.execute(f"DELETE FROM {target} WHERE {predicate}")
+                if _cursor_count(cursor, target, predicate):
+                    raise PipelineError(
+                        "Snowflake period rows remain after DELETE; rolling back.", "SNOWFLAKE_LOAD_ERROR"
+                    )
             cursor.execute(f"INSERT INTO {target} ({cols}) SELECT {cols} FROM {stage}")
             after = _cursor_metrics(cursor, target, predicate)
             if not compare_metrics(expected, after) or _snowflake_multiset_difference(
@@ -578,6 +593,9 @@ def load_snowflake_period(spark, options, frame, anio, mes, run_id, observed_met
             with contextlib.suppress(Exception):
                 cursor.close()
     return {
+        "load_action": load_action,
+        "existing_period_rows": existing_rows,
+        "deleted_period_rows": existing_rows,
         "target_rows_before": before["rows"],
         "target_rows_after": after["rows"],
         "target_amount_before": before["amount"],

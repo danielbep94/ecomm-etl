@@ -213,14 +213,14 @@ def run_pipeline(anio, mes, force_reprocess=False, *, spark=None, dbutils=None):
         stage = "DISCOVERY"
         manifest = E.list_incoming_files(dbutils, run_context.run_id, anio)
         discovery_completed = True
-        issues = E.validate_file_batch(manifest, anio)
+        issues = E.validate_file_batch(manifest, anio, mes)
         business_metrics["files_discovered"] = len(manifest)
         for item, rule, count, description in issues:
             report.add(
                 item.get("LOGICAL_DATASET") if item else None,
                 rule,
                 max(count, 1),
-                category="FILE_NAME" if rule in {"FILE_NAME", "FILE_YEAR"} else "FILE_DISCOVERY",
+                category="FILE_NAME" if rule in {"FILE_NAME", "FILE_YEAR", "FILE_PERIOD"} else "FILE_DISCOVERY",
                 description=description,
                 source=item.get("ORIGINAL_FILE_NAME") if item else None,
             )
@@ -238,15 +238,10 @@ def run_pipeline(anio, mes, force_reprocess=False, *, spark=None, dbutils=None):
         snowflake_options = get_snowflake_options(dbutils)
         stage = "IDEMPOTENCY"
         history = L.read_pipeline_history(spark, snowflake_options, anio, mes)
-        run_type = L.classify_run(history, force_reprocess)
+        # 4.0: a previously loaded period no longer blocks the run. The Snowflake load checks
+        # whether the period exists and replaces it (DELETE + INSERT) or appends it.
+        run_type = L.classify_run(history)
         business_metrics["run_type"] = run_type
-        report.add(
-            "ECOMMERCE_FACT",
-            "PERIOD_NOT_PREVIOUSLY_SUCCEEDED",
-            int(run_type == "DUPLICATE_PERIOD"),
-            category="DUPLICATE_PERIOD",
-            description="A successful period requires FORCE_REPROCESS=true.",
-        )
         stage = "EXTRACTION"
         for dataset, definitions in C.SOURCE_DEFINITIONS.items():
             items = by_dataset.get(dataset, [])
@@ -332,6 +327,19 @@ def run_pipeline(anio, mes, force_reprocess=False, *, spark=None, dbutils=None):
                     unmatched_product_rows=coverage["UNMATCHED_PRODUCT_ROWS"],
                     unmatched_store_rows=coverage["UNMATCHED_STORE_ROWS"],
                 )
+        # Step 1: the new catalogs must match the new fact file (checked above).
+        # Step 2: only if step 1 and every other rule passed, the already-loaded historical fact
+        # (all periods except ANIO/MES, which is replaced) must also match the new catalogs.
+        catalog_mismatch_message = None
+        if V.new_fact_catalog_mismatch(report):
+            catalog_mismatch_message = V.NEW_FACT_CATALOG_MISMATCH_MESSAGE
+        elif not report.failed and monthly is not None:
+            historical_unmatched = V.validate_historical_references(
+                spark.table(C.FACT_CURATED_TABLE), typed["EDP_CATALOG"], typed["WATERS_CATALOG"], report, anio, mes
+            )
+            business_metrics["fact_metrics"]["historical_unmatched_product_rows"] = historical_unmatched
+            if historical_unmatched:
+                catalog_mismatch_message = V.HISTORICAL_FACT_CATALOG_MISMATCH_MESSAGE
         business_metrics["files_validated"] = sum(
             not any(
                 r["VALIDATION_STATUS"] == "FAIL" and r["SOURCE_FILE_NAME"] == item["ORIGINAL_FILE_NAME"]
@@ -369,8 +377,11 @@ def run_pipeline(anio, mes, force_reprocess=False, *, spark=None, dbutils=None):
         report.log(logger)
         L.persist_validation_results(spark, report)
         if report.failed:
+            prefix = f"{catalog_mismatch_message} " if catalog_mismatch_message else ""
+            if catalog_mismatch_message:
+                print(f"PROCESS STOPPED: {catalog_mismatch_message}")
             raise V.ValidationError(
-                f"The complete four-file batch failed validation. Failed rules: {report.failure_summary()}. "
+                f"{prefix}The complete four-file batch failed validation. Failed rules: {report.failure_summary()}. "
                 f"See {C.VALIDATION_RESULTS_TABLE} for RUN_ID={report.run_id}.",
                 report.error_type,
             )
@@ -448,7 +459,7 @@ def run_pipeline(anio, mes, force_reprocess=False, *, spark=None, dbutils=None):
         if not discovery_completed:
             try:
                 manifest = E.list_incoming_files(dbutils, run_context.run_id)
-                E.validate_file_batch(manifest, report.anio)
+                E.validate_file_batch(manifest, report.anio, report.mes)
                 source_files = _file_mapping(manifest)
                 business_metrics["files_discovered"] = len(manifest)
                 business_metrics["source_files"] = source_files
@@ -512,7 +523,7 @@ def run_qa_validation(
     anio, mes, run_id=None, logical_dataset=None, bu=None, id_interno=None, id_store=None, *, spark=None, dbutils=None
 ):
     """Read-only QA from persisted Delta and Snowflake; incoming is never accessed."""
-    anio, mes, _ = V.validate_parameters(anio, mes)
+    anio, mes, _ = V.validate_parameters(anio, mes, allow_all=True)
     spark, dbutils = _runtime(spark, dbutils)
     L.verify_hive_objects(spark)
     options = get_snowflake_options(dbutils)

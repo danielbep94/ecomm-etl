@@ -130,9 +130,6 @@ def test_supplied_context_schema_and_decimal_normalization():
     assert record["SOURCE_ROWS"] == 10 and record["TARGET_ROW_DELTA"] == 3
     assert isinstance(record["DURATION_SECONDS"], float)
     assert record["CREATED_AT_UTC"] == record["COMPLETED_AT_UTC"]
-    assert R.parse_optional_int("{{job.run_id}}") is None
-    assert R.parse_optional_int("not available") is None
-    assert R.parse_utc_datetime("not available") is None
     assert R.metrics_to_json({}) is None
 
 

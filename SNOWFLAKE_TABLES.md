@@ -76,7 +76,7 @@ El ETL copia la historia completa de catálogos Delta a staging y usa MERGE por
 RUN_ID + ID para insertar snapshots nuevos y actualizar vigencias de existentes,
 sin borrar historia. Crea cuatro staging transitorios con sufijo RUN_ID, comprueba
 conteos y registros, y abre una única transacción nativa: tres MERGE, reemplazo
-DELETE/INSERT del ANIO/MES de la fact, o de todo ANIO con MES=ALL, conciliación exacta de las cuatro tablas y
+DELETE + INSERT del ANIO/MES de la fact si ya existe (REPLACE) o solo INSERT si no existe (APPEND), conciliación exacta de las cuatro tablas y
 verificación de joins de toda la fact, incluidos meses anteriores. Confirma todo
 con COMMIT o intenta ROLLBACK ante un error. Todo DDL ocurre fuera de la transacción.
 Al finalizar intenta eliminar los cuatro staging; las fallas quedan en métricas.
@@ -173,35 +173,21 @@ los totales nulos cuando todos los valores son NULL. Respeta los filtros de QA.
 Los catálogos rechazan cualquier duplicado por snapshot, incluso registros
 idénticos; las claves de versiones históricas se validan antes del staging.
 
-## Carga de archivo anual
+## Carga mensual (v4.0)
 
-Usa ANIO=2026 y MES=ALL en el notebook de carga y en QA. El SQL del reemplazo
-anual usa `WHERE ANIO=2026`; todo ese año se sustituye con los registros del
-archivo, incluso si este contiene menos de doce meses. Los meses ausentes del
-archivo se eliminan del año reemplazado. Otros años se conservan. Sigue siendo
-una sola transacción Snowflake para los tres catálogos y la fact completa.
+Desde 4.0 la fact es mensual (`FACT_TABLE_YYYYMM.csv`) y `MES=ALL` ya no se admite
+en cargas; solo QA acepta `MES=ALL` para revisar un año completo. Cargar un mes ya
+existente lo reemplaza (DELETE + INSERT) sin tocar los demás meses ni años;
+`FORCE_REPROCESS` se ignora. Las columnas y tipos de las cuatro tablas no cambian.
 
-Para cargar 2025 después de 2026, sube la fact FULL_2025 y los tres catálogos,
-usa ANIO=2025/MES="ALL" y FORCE_REPROCESS=False si 2025 no tiene una carga exitosa.
-El predicado pasa a WHERE ANIO=2025; los hechos 2026 y sus snapshots históricos
-siguen disponibles. No ejecutes el reset para añadir otro año. El resumen de
-filas del run cuenta únicamente el periodo seleccionado. Consulta QA para el
-año deseado mediante la variable manual ANIO.
-
-Las columnas y tipos de las cuatro tablas no cambian. La fact conserva el mes
-real derivado de TIME_ID; el campo MES del lote en catálogos/validaciones es NULL
-para una carga anual. El tracker registra los límites del año. Los controles de
-reproceso consultan periodos solapados para proteger tanto cargas mensuales como
-anuales ya exitosas. QA anual une catálogos por RUN_ID, incluso si cada mes se
-cargó en un intento diferente.
-
-## Esquema aprobado, versión 3.2
+## Esquema aprobado
 
 Los productos tienen doce columnas fuente sin SKU, la fact cinco sin BU y las
 tiendas cuatro con ID_STORE entero. UNIDADES, MONTO y FACTOR_CONVERSION se almacenan
 como DOUBLE nullable. El marcador `-` y los otros faltantes se conservan como NULL,
-con WARNING y muestras que identifican sus claves. No se imputa cero. Un factor
-no nulo cero/negativo sigue fallando, con muestras de producto y valor.
+con WARNING y muestras que identifican sus claves. No se imputa cero.
+`FACTOR_CONVERSION = 0` se guarda como NULL con WARNING `ZERO_FACTOR_CONVERSION_AS_NULL`;
+un factor negativo falla (`POSITIVE_FACTOR_CONVERSION`), con muestras de producto y valor.
 No se crean columnas SKU, PRODUCT_SKU o BU en el
 modelo nuevo. NORMALIZED_BU es una columna operativa derivada desde el catálogo
 de cada producto y selecciona EDP o Waters en el join. El usuario confirmó que los
@@ -219,7 +205,7 @@ SANITIZED_VALUE. Los mismos valores limpios se escriben en Delta y Snowflake.
 
 ## Reset explícito de las tablas de prueba
 
-`tests/reset_ecommerce_test_tables.py` reinicia estas cuatro tablas y las cinco
+`tests/reset_ecommerce_test_tables` reinicia estas cuatro tablas y las cinco
 tablas Delta de negocio con el esquema actual, comprueba cero filas y preserva
 PIPELINE_RUNS, los hallazgos de validación y los CSV. El usuario confirmó que los
 destinos configurados son tablas de prueba. El reset descarta todas sus ventas y
@@ -227,4 +213,4 @@ snapshots, y queda fuera del ETL habitual. Detén todos los escritores antes de
 ejecutarlo. Snowflake recrea cada tabla con COPY GRANTS; requiere OWNERSHIP o
 equivalente. No es una transacción entre sistemas. Después de un fallo revisa
 TABLE_NAME/COMPLETED_TABLES y repite el reset. Después de completarlo, sube los
-cuatro CSV y usa FORCE_REPROCESS=true para repetir un periodo con historial previo.
+cuatro CSV y ejecuta el job con el ANIO/MES del archivo.

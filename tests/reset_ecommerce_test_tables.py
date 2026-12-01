@@ -21,6 +21,7 @@
 
 # COMMAND ----------
 
+# DBTITLE 1,Mostrar destinos del reset
 # Databricks injects these objects into the notebook namespace.
 spark = globals()["spark"]
 dbutils = globals()["dbutils"]
@@ -42,9 +43,10 @@ display(spark.createDataFrame(_target_rows, "SYSTEM string, TABLE_NAME string"))
 
 # COMMAND ----------
 
+# DBTITLE 1,Ejecutar reset
 _reset_options = get_snowflake_options(dbutils)
 _reset_results = reset_business_test_tables(spark, _reset_options, _reset_logger)
 display(spark.createDataFrame(_reset_results, "SYSTEM string, TABLE_NAME string, ROWS_AFTER long"))
 print(f"RESET_ID={_reset_id} | STATUS=SUCCEEDED | EMPTY_TABLES={len(_reset_results)}")
-print("Vuelve a subir los cuatro CSV a incoming y ejecuta el job con ANIO/MES y FORCE_REPROCESS=true.")
-print("El historial se conserva; FORCE_REPROCESS=true permite repetir periodos exitosos anteriores al reset.")
+print("Vuelve a subir los cuatro CSV a incoming y ejecuta el job con el ANIO/MES del archivo FACT_TABLE_YYYYMM.csv.")
+print("PIPELINE_RUNS se conserva; desde 4.0 un periodo ya cargado se reemplaza automáticamente.")

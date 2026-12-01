@@ -168,6 +168,49 @@ def test_snowflake_transaction_and_rollback(spark, star_payloads, monkeypatch, f
     assert observed["remaining_staging_tables"] == []
 
 
+@pytest.mark.parametrize("period_rows,action", [(0, "APPEND"), (2, "REPLACE")])
+def test_snowflake_period_append_or_replace(spark, star_payloads, monkeypatch, period_rows, action):
+    """4.0: DELETE only when ANIO/MES already exists in the Snowflake fact; otherwise append."""
+    fact, catalogs, run_id = star_payloads
+    payloads = {C.SNOWFLAKE_CATALOG_TABLES[k]: v for k, v in catalogs.items()}
+    payloads[C.TARGET_SNOWFLAKE_TABLE] = fact
+    cursor = Cursor(payloads, period_rows=period_rows)
+    conn = Mock()
+    conn.cursor.return_value = cursor
+
+    @contextlib.contextmanager
+    def connection(options):
+        yield conn
+
+    monkeypatch.setattr(L, "snowflake_connection", connection)
+    writer = Mock()
+    writer.format.return_value = writer
+    writer.options.return_value = writer
+    writer.option.return_value = writer
+    writer.mode.return_value = writer
+    monkeypatch.setattr(type(fact), "write", property(lambda self: writer))
+    monkeypatch.setattr(
+        L,
+        "snowflake_read",
+        lambda _, options, query: next(
+            frame for table, frame in payloads.items() if "FROM " + table + "_STAGE_" in query
+        ),
+    )
+    observed = {}
+    result = L.load_snowflake_period(spark, {}, fact, 2025, 7, run_id, observed, catalogs)
+    assert result["load_action"] == observed["load_action"] == action
+    assert result["existing_period_rows"] == period_rows
+    deletes = [sql for sql in cursor.commands if sql.startswith("DELETE FROM")]
+    assert len(deletes) == (1 if action == "REPLACE" else 0)
+    if deletes:
+        assert deletes[0].endswith("WHERE ANIO=2025 AND MES=7")
+        assert cursor.commands.index(deletes[0]) < next(
+            i for i, sql in enumerate(cursor.commands) if sql.startswith("INSERT INTO")
+        )
+    assert sum(sql.startswith("INSERT INTO") for sql in cursor.commands) == 1
+    assert "COMMIT" in cursor.commands and "ROLLBACK" not in cursor.commands
+
+
 def test_existing_incompatible_schema_is_not_replaced(star_payloads):
     fact, _, _ = star_payloads
     cursor = Cursor({C.TARGET_SNOWFLAKE_TABLE: fact}, incompatible=True)
@@ -203,8 +246,10 @@ def test_idempotency_classification(spark):
     success = spark.createDataFrame([("SUCCEEDED",), ("FAILED",)], "STATUS string")
     assert L.classify_run(empty, False) == "FIRST_LOAD"
     assert L.classify_run(failed, False) == "RETRY"
-    assert L.classify_run(success, False) == "DUPLICATE_PERIOD"
+    # 4.0: a successful period is replaced automatically; FORCE_REPROCESS is ignored.
+    assert L.classify_run(success, False) == "REPROCESS"
     assert L.classify_run(success, True) == "REPROCESS"
+    assert L.classify_run(success) == "REPROCESS"
 
 
 def test_unsafe_identifiers_rejected():
