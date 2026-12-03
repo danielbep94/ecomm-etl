@@ -17,6 +17,7 @@ htmlcov/
 !.env.example
 .databrickscfg
 .databricks/
+conf/
 
 # Notebooks y editor
 .ipynb_checkpoints/
