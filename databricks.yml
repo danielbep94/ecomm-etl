@@ -1,0 +1,56 @@
+# Declarative Automation Bundle for the e-commerce monthly load (v4.0).
+# Deploy: databricks bundle validate && databricks bundle deploy -t prod
+# Run:    databricks bundle run job_ecommerce_danone_auto -t prod
+bundle:
+  name: ecomm-etl
+
+variables:
+  notification_email:
+    description: Address that receives failure notifications.
+    default: victor.hernandez29@danone.com
+  cluster_id:
+    description: Existing all-purpose cluster that runs the job (the job owner cannot create job clusters).
+    default: 1121-012826-g7kkhxvv
+
+resources:
+  jobs:
+    job_ecommerce_danone_auto:
+      name: ecommerce_danone_monthly_auto
+      description: >
+        Monthly e-commerce load (EDP, WATERS, STORE catalogs + FACT_TABLE_YYYYMM.csv) to
+        hive_metastore.ecomm_dph and PRD_MDP.MDP_STG. ANIO/MES are taken from the fact file name.
+      max_concurrent_runs: 1
+      timeout_seconds: 7200
+      # Manual by default. To schedule, uncomment and set pause_status: UNPAUSED.
+      # schedule:
+      #   quartz_cron_expression: "0 0 8 5 * ?"
+      #   timezone_id: America/Mexico_City
+      #   pause_status: PAUSED
+      email_notifications:
+        on_failure:
+          - ${var.notification_email}
+      tags:
+        DatabricksProject: DPH
+        pipeline: ecommerce_danone
+      # No job parameters: ANIO/MES are read from FACT_TABLE_YYYYMM.csv in incoming.
+      # Runs on an existing cluster (HERNANDEZ Victor's Cluster): the job owner is not
+      # authorized to create job clusters. It needs Hive metastore + DBFS FileStore access.
+      tasks:
+        - task_key: load_ecommerce_month
+          existing_cluster_id: ${var.cluster_id}
+          max_retries: 0  # Not idempotent after a partial Snowflake failure; see README.
+          notebook_task:
+            notebook_path: ./notebooks/job_ecommerce_danone_auto.ipynb
+            source: WORKSPACE
+          libraries:
+            - whl: /Workspace/Shared/Libraries/snowflake_connection/snowflake_utils-0.0.0-py3-none-any.whl
+
+targets:
+  prod:
+    mode: production
+    default: true
+    workspace:
+      host: https://adb-6635185206823542.2.azuredatabricks.net
+      root_path: /Workspace/Users/victor.hernandez29@danone.com/.bundle/${bundle.name}/${bundle.target}
+    run_as:
+      user_name: victor.hernandez29@danone.com
